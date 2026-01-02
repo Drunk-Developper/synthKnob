@@ -13,6 +13,7 @@
 #include "user_config.h"
 #include "audio_bsp.h"
 #include "ble_midi_manager.h"
+#include "drum_sequencer.h"
 
 // Knob globals
 EventGroupHandle_t knob_even_ = NULL;
@@ -20,6 +21,9 @@ static knob_handle_t s_knob = 0;
 lv_obj_t *volume_label = NULL;
 
 // UI Globals
+lv_obj_t *tv;
+lv_obj_t *tile_synth;
+lv_obj_t *tile_drum;
 lv_obj_t *note_btns[12];
 lv_obj_t *param_btns[13];
 int current_note_idx = -1;
@@ -178,46 +182,59 @@ static void user_encoder_loop_task(void *arg)
     if(READ_BIT(even,1)) change_amount = 1;  // Right
 
     if (change_amount != 0) {
-        // Update Value
-        param_values[current_param_idx] += change_amount;
-        
-        if (current_param_idx == 10) { // Octave
-             if (param_values[current_param_idx] < 1) param_values[current_param_idx] = 1;
-             if (param_values[current_param_idx] > 6) param_values[current_param_idx] = 6;
-        } else if (current_param_idx == 11) { // Scale
-             if (param_values[current_param_idx] < 0) param_values[current_param_idx] = 0;
-             if (param_values[current_param_idx] >= NUM_SCALES) param_values[current_param_idx] = NUM_SCALES - 1;
-             update_note_visibility();
-        } else if (current_param_idx == 12) { // Root
-             if (param_values[current_param_idx] < 0) param_values[current_param_idx] = 0;
-             if (param_values[current_param_idx] > 11) param_values[current_param_idx] = 11;
-             update_note_visibility();
-        } else {
-             if (param_values[current_param_idx] < 0) param_values[current_param_idx] = 0;
-             if (param_values[current_param_idx] > 100) param_values[current_param_idx] = 100;
+        bool is_drum_active = false;
+        if (example_lvgl_lock(-1)) {
+            lv_obj_t * active_tile = lv_tileview_get_tile_act(tv);
+            if (active_tile == tile_drum) {
+                is_drum_active = true;
+            }
+            example_lvgl_unlock();
         }
 
-        // Apply to Synth
-        switch(current_param_idx) {
-            case 0: set_synth_cutoff(param_values[0]); break;
-            case 1: set_synth_resonance(param_values[1]); break;
-            case 2: set_synth_lfo_rate(param_values[2]); break;
-            case 3: set_synth_lfo_depth(param_values[3]); break;
-            case 4: set_synth_waveform(param_values[4]); break;
-            case 5: set_synth_volume(param_values[5]); break;
-            case 6: set_synth_attack(param_values[6]); break;
-            case 7: set_synth_decay(param_values[7]); break;
-            case 8: set_synth_sustain(param_values[8]); break;
-            case 9: set_synth_release(param_values[9]); break;
-            case 10: 
-                if (current_note_idx >= 0) {
-                     float freq = note_freqs[current_note_idx] * pow(2, param_values[10] - 3);
-                     set_synth_frequency(freq);
-                }
-                break;
+        if (is_drum_active) {
+             drum_sequencer_on_encoder(change_amount);
+        } else {
+            // Update Value
+            param_values[current_param_idx] += change_amount;
+            
+            if (current_param_idx == 10) { // Octave
+                 if (param_values[current_param_idx] < 1) param_values[current_param_idx] = 1;
+                 if (param_values[current_param_idx] > 6) param_values[current_param_idx] = 6;
+            } else if (current_param_idx == 11) { // Scale
+                 if (param_values[current_param_idx] < 0) param_values[current_param_idx] = 0;
+                 if (param_values[current_param_idx] >= NUM_SCALES) param_values[current_param_idx] = NUM_SCALES - 1;
+                 update_note_visibility();
+            } else if (current_param_idx == 12) { // Root
+                 if (param_values[current_param_idx] < 0) param_values[current_param_idx] = 0;
+                 if (param_values[current_param_idx] > 11) param_values[current_param_idx] = 11;
+                 update_note_visibility();
+            } else {
+                 if (param_values[current_param_idx] < 0) param_values[current_param_idx] = 0;
+                 if (param_values[current_param_idx] > 100) param_values[current_param_idx] = 100;
+            }
+
+            // Apply to Synth
+            switch(current_param_idx) {
+                case 0: set_synth_cutoff(param_values[0]); break;
+                case 1: set_synth_resonance(param_values[1]); break;
+                case 2: set_synth_lfo_rate(param_values[2]); break;
+                case 3: set_synth_lfo_depth(param_values[3]); break;
+                case 4: set_synth_waveform(param_values[4]); break;
+                case 5: set_synth_volume(param_values[5]); break;
+                case 6: set_synth_attack(param_values[6]); break;
+                case 7: set_synth_decay(param_values[7]); break;
+                case 8: set_synth_sustain(param_values[8]); break;
+                case 9: set_synth_release(param_values[9]); break;
+                case 10: 
+                    if (current_note_idx >= 0) {
+                         float freq = note_freqs[current_note_idx] * pow(2, param_values[10] - 3);
+                         set_synth_frequency(freq);
+                    }
+                    break;
+            }
+            changed = true;
+            Serial.printf("%s: %d\n", param_names[current_param_idx], param_values[current_param_idx]);
         }
-        changed = true;
-        Serial.printf("%s: %d\n", param_names[current_param_idx], param_values[current_param_idx]);
     }
 
     if (changed && volume_label && example_lvgl_lock(-1)) {
@@ -260,10 +277,22 @@ void setup()
   // Create UI
   if (example_lvgl_lock(-1)) {
     lv_obj_clean(lv_scr_act());
-    lv_obj_set_style_bg_color(lv_scr_act(), lv_color_hex(0x264653), 0);
+    
+    // Create Tileview
+    tv = lv_tileview_create(lv_scr_act());
+    lv_obj_set_style_bg_color(tv, lv_color_hex(0x000000), 0);
 
+    // Tile 1: Synth
+    tile_synth = lv_tileview_add_tile(tv, 0, 0, LV_DIR_RIGHT);
+    lv_obj_set_style_bg_color(tile_synth, lv_color_hex(0x264653), 0);
+
+    // Tile 2: Drum
+    tile_drum = lv_tileview_add_tile(tv, 1, 0, LV_DIR_LEFT);
+    lv_obj_set_style_bg_color(tile_drum, lv_color_hex(0x1D3557), 0);
+
+    // --- Build Synth UI on tile_synth ---
     // Center Label
-    volume_label = lv_label_create(lv_scr_act());
+    volume_label = lv_label_create(tile_synth);
     lv_obj_set_style_text_align(volume_label, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_font(volume_label, &lv_font_montserrat_48, 0);
     lv_obj_set_style_text_color(volume_label, lv_color_hex(0xE76F51), 0);
@@ -276,7 +305,7 @@ void setup()
     // 1. Outer Ring: Notes (Radius 150)
     int radius_notes = 150;
     for(int i=0; i<12; i++) {
-        lv_obj_t * btn = lv_btn_create(lv_scr_act());
+        lv_obj_t * btn = lv_btn_create(tile_synth);
         lv_obj_set_size(btn, 50, 50);
         lv_obj_set_style_radius(btn, LV_RADIUS_CIRCLE, 0);
         lv_obj_set_style_bg_color(btn, lv_color_hex(0xF4A261), 0);
@@ -301,7 +330,7 @@ void setup()
     // 2. Inner Ring: Params (Radius 92)
     int radius_params = 92;
     for(int i=0; i<13; i++) {
-        lv_obj_t * btn = lv_btn_create(lv_scr_act());
+        lv_obj_t * btn = lv_btn_create(tile_synth);
         lv_obj_set_size(btn, 44, 44);
         lv_obj_set_style_radius(btn, LV_RADIUS_CIRCLE, 0);
         lv_obj_set_style_bg_color(btn, lv_color_hex(0x2A9D8F), 0);
@@ -326,6 +355,10 @@ void setup()
 
     // Select first param by default
     lv_obj_add_state(param_btns[0], LV_STATE_CHECKED);
+
+    // --- Build Drum UI on tile_drum ---
+    drum_sequencer_init();
+    drum_sequencer_create_ui(tile_drum);
 
     example_lvgl_unlock();
     

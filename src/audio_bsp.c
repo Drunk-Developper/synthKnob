@@ -7,6 +7,7 @@
 #include "driver/gpio.h"
 #include "esp_log.h"
 #include "driver/i2s_pdm.h"
+#include "drum_sequencer.h"
 
 static const char *TAG = "user_audio";
 
@@ -226,6 +227,14 @@ static void synth_loop_task(void *arg)
 
         // Volume & Envelope
         out *= (p_volume / 100.0f) * env_level;
+
+        // Mix Drum
+        float drum_out = drum_sequencer_audio_step();
+        out += drum_out;
+
+        // Hard Clip again just in case
+        if (out > 1.0f) out = 1.0f;
+        if (out < -1.0f) out = -1.0f;
 
         samples[i] = (int16_t)(out * 10000.0f); // Scale to 16-bit
     }

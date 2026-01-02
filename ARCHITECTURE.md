@@ -25,16 +25,19 @@ graph TD
         EventGroup[Knob EventGroup]
         Mutex[LVGL Mutex]
         Params[Synth Parameters]
+        DrumState[Drum State]
     end
 
     Knob -->|Interrupts| EventGroup
     EventGroup -->|WaitBits| EncoderTask
     EncoderTask -->|Update| Params
+    EncoderTask -->|Update| DrumState
     EncoderTask -->|Lock & Update| Mutex
     Mutex -->|Protected Access| LCD
     Touch -->|I2C Poll| LVGLTask
     LVGLTask -->|Refresh Timer| LCD
     AudioTask -->|Read| Params
+    AudioTask -->|Read| DrumState
     AudioTask -->|Write Samples| Audio
 ```
 
@@ -44,17 +47,30 @@ graph TD
 - **Responsibility**: Orchestration, initialization, and business logic.
 - **Key Task**: `user_encoder_loop_task`.
     - Waits for knob events (Left/Right turns).
-    - Updates the currently selected parameter (Cutoff, Resonance, ADSR, Scale, Root, etc.).
-    - Updates the UI (Label) to reflect the new value.
-    - Triggers `update_note_visibility()` when Scale or Root changes to dim invalid notes.
+    - Checks active screen (Synth vs Drum).
+    - **Synth Mode**: Updates synth parameters (Cutoff, Resonance, ADSR, etc.).
+    - **Drum Mode**: Updates drum parameters (Shape, Offset, BPM, Layer).
+    - Updates the UI to reflect changes.
 - **UI Logic**:
-    - Manages the 12-note ring (Note On/Off events).
-    - Manages the 13-parameter ring (Selection logic).
-    - Implements music theory logic (`is_note_in_scale`) to filter notes based on the selected Scale and Root.
+    - Manages `lv_tileview` for screen switching.
+    - Routes input events to the appropriate subsystem.
 
-### 2. Audio Subsystem (`audio_bsp.c`, `audio_bsp.h`)
+### 2. Drum Sequencer (`drum_sequencer.cpp/h`)
+- **Responsibility**: Euclidean rhythm generation and drum synthesis.
+- **Features**:
+    - 4-Layer Polyphony (Kick, Snare, Hi-Hat, Clap).
+    - Euclidean pattern generation based on point count (0-64 steps).
+    - Visual feedback with lines and LEDs for all layers (dimmed/highlighted).
+- **Thread Safety**: Uses a Mutex to protect state shared between the UI task (drawing lines/LEDs) and the Audio task (generating sound).
+
+### 3. Audio Subsystem (`audio_bsp.c`, `audio_bsp.h`)
 - **Task**: `synth_loop_task`.
-- **Engine**:
+- **Responsibility**: Real-time audio synthesis.
+- **Logic**:
+    - Runs in a high-priority loop.
+    - Mixes output from the **Synth Engine** (Oscillators + Filter + Envelope) and the **Drum Sequencer**.
+    - Writes to I2S buffer.
+- **Synth Engine Details**:
     - **Oscillator**: Generates Sawtooth/Square waves.
     - **Filter**: State Variable Filter (SVF) for Cutoff/Resonance.
     - **LFO**: Modulates the filter cutoff.
@@ -63,14 +79,18 @@ graph TD
     - Parameters are updated atomically (mostly uint16_t/float) from the main task.
     - The audio loop reads these parameters every block (256 samples) to update DSP coefficients.
 
-### 3. UI Subsystem (`lcd_bsp.c`, `lcd_bsp.h`)
+### 4. UI & Display Subsystem (`lcd_bsp.c`, `lcd_bsp.h`)
 - **Library**: LVGL 8.3.11.
 - **Rendering**: Uses a dedicated task `example_lvgl_port_task` to call `lv_timer_handler()` periodically.
+- **Features**:
+    - Manages the 12-note ring (Note On/Off events).
+    - Manages the 13-parameter ring (Selection logic).
+    - Implements music theory logic (`is_note_in_scale`) to filter notes based on the selected Scale and Root.
 - **Thread Safety**:
     - A recursive mutex `lvgl_mux` protects LVGL internal state.
     - **Rule**: Any task *other than* the LVGL port task must acquire this lock before calling any `lv_...` function.
 
-### 4. Input Subsystem
+### 5. Input Subsystem
 - **Knob**:
     - **Mechanism**: GPIO interrupts trigger callbacks.
     - **Communication**: Callbacks set bits in a FreeRTOS `EventGroup` (`knob_even_`).
