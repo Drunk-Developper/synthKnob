@@ -1,0 +1,477 @@
+#include "drum_sequencer.h"
+#include <math.h>
+#include <stdio.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+
+// --- Constants ---
+#define SAMPLE_RATE 44100
+#define NUM_STEPS 16
+#define UI_RADIUS 140
+#define UI_CENTER_X 180
+#define UI_CENTER_Y 180
+
+// --- State ---
+typedef struct {
+    drum_shape_t shape;
+    int offset;
+    drum_sound_t sound;
+    uint32_t color;
+    
+    // Audio State
+    float phase;
+    float env;
+} drum_layer_t;
+
+static drum_layer_t layers[3] = {
+    {DRUM_SHAPE_TRIANGLE, 0, DRUM_SOUND_KICK, 0xFF0000, 0.0f, 0.0f}, // Kick (Red)
+    {DRUM_SHAPE_SQUARE, 4, DRUM_SOUND_SNARE, 0x0000FF, 0.0f, 0.0f}, // Snare (Blue)
+    {DRUM_SHAPE_LOZENGE, 8, DRUM_SOUND_HH, 0xFFFF00, 0.0f, 0.0f}     // HH (Yellow)
+};
+
+static int selected_layer_idx = 0; // 0: Kick, 1: Snare, 2: HH
+static int current_bpm = 90;
+static bool is_playing = false;
+static int current_step = 0;
+static int selected_param_idx = 0; // 0: Shape, 1: Offset, 2: BPM, 3: Sound, 4: Layer
+
+// Audio State
+static uint32_t samples_per_step = 0;
+static uint32_t sample_counter = 0;
+
+// UI Objects
+static lv_obj_t *step_leds[NUM_STEPS];
+static lv_obj_t *play_btn;
+static lv_obj_t *play_label;
+static lv_obj_t *param_btns[5];
+static lv_obj_t *lines[NUM_STEPS * 3]; // Pool of lines
+
+// Mutex for thread safety between UI and Audio
+static SemaphoreHandle_t mutex = NULL;
+
+// --- Patterns ---
+// 1 = Hit, 0 = Rest
+static const uint8_t patterns[DRUM_SHAPE_COUNT][NUM_STEPS] = {
+    // Off
+    {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    // Triangle (approx)
+    {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0}, 
+    // Square
+    {1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0},
+    // Lozenge (Rhombus-like)
+    {1, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0},
+    // Diamond (Narrower)
+    {1, 0, 1, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0}
+};
+
+// --- Helper Functions ---
+
+static bool is_step_active(int layer_idx, int step) {
+    int pattern_idx = (step - layers[layer_idx].offset + NUM_STEPS) % NUM_STEPS;
+    return patterns[layers[layer_idx].shape][pattern_idx];
+}
+
+static void update_samples_per_step() {
+    if (current_bpm < 1) current_bpm = 1;
+    // 16th notes: 4 steps per beat
+    // Steps per second = (BPM * 4) / 60
+    // Samples per step = SAMPLE_RATE / Steps per second
+    samples_per_step = (uint32_t)((60.0f * SAMPLE_RATE) / (current_bpm * 4.0f));
+}
+
+// --- Audio Generation ---
+
+// Simple Noise Generator
+static float noise() {
+    return ((float)rand() / (float)RAND_MAX) * 2.0f - 1.0f;
+}
+
+static void trigger_sound(int layer_idx) {
+    layers[layer_idx].phase = 0.0f;
+    layers[layer_idx].env = 1.0f;
+}
+
+float drum_sequencer_audio_step(void) {
+    if (!mutex) return 0.0f;
+    
+    float output = 0.0f;
+
+    if (is_playing) {
+        sample_counter++;
+        if (sample_counter >= samples_per_step) {
+            sample_counter = 0;
+            current_step = (current_step + 1) % NUM_STEPS;
+            
+            // Check triggers for all layers
+            for(int i=0; i<3; i++) {
+                if (is_step_active(i, current_step)) {
+                    trigger_sound(i);
+                }
+            }
+        }
+    }
+
+    // Synthesis for all layers
+    for(int i=0; i<3; i++) {
+        float layer_out = 0.0f;
+        if (layers[i].env > 0.001f) {
+            switch (layers[i].sound) {
+                case DRUM_SOUND_KICK:
+                    // Frequency sweep 150Hz -> 50Hz
+                    {
+                        float freq = 50.0f + (100.0f * layers[i].env * layers[i].env);
+                        float phase_inc = freq / SAMPLE_RATE;
+                        layers[i].phase += phase_inc;
+                        if (layers[i].phase > 1.0f) layers[i].phase -= 1.0f;
+                        layer_out = sinf(layers[i].phase * 6.28318f) * layers[i].env;
+                        layers[i].env *= 0.9995f; // Decay
+                    }
+                    break;
+                case DRUM_SOUND_SNARE:
+                    // Tone + Noise
+                    {
+                        float freq = 200.0f;
+                        float phase_inc = freq / SAMPLE_RATE;
+                        layers[i].phase += phase_inc;
+                        if (layers[i].phase > 1.0f) layers[i].phase -= 1.0f;
+                        float tone = sinf(layers[i].phase * 6.28318f);
+                        float n = noise();
+                        layer_out = (tone * 0.5f + n * 0.5f) * layers[i].env;
+                        layers[i].env *= 0.999f; // Decay
+                    }
+                    break;
+                case DRUM_SOUND_HH:
+                    // High pass noise
+                    {
+                        float n = noise();
+                        layer_out = n * layers[i].env * 0.5f;
+                        layers[i].env *= 0.995f; // Fast Decay
+                    }
+                    break;
+                default:
+                    break;
+            }
+        } else {
+            layers[i].env = 0.0f;
+        }
+        output += layer_out;
+    }
+
+    // Soft clipper
+    if (output > 1.0f) output = 1.0f;
+    if (output < -1.0f) output = -1.0f;
+
+    return output;
+}
+
+// --- UI Functions ---
+
+static void update_leds() {
+    for (int i = 0; i < NUM_STEPS; i++) {
+        bool active = false;
+        uint32_t color = 0x888888;
+        
+        // Priority to selected layer
+        if (is_step_active(selected_layer_idx, i)) {
+            active = true;
+            color = layers[selected_layer_idx].color;
+        } else {
+            // Check other layers
+            for(int l=0; l<3; l++) {
+                if (l != selected_layer_idx && is_step_active(l, i)) {
+                    active = true;
+                    color = layers[l].color;
+                    break;
+                }
+            }
+        }
+
+        if (active) {
+            lv_obj_set_style_bg_color(step_leds[i], lv_color_hex(color), 0);
+            lv_obj_set_style_bg_opa(step_leds[i], LV_OPA_COVER, 0);
+            lv_obj_set_size(step_leds[i], 20, 20);
+            lv_obj_set_style_radius(step_leds[i], 10, 0);
+        } else {
+            lv_obj_set_style_bg_color(step_leds[i], lv_color_hex(0x444444), 0); // Dark grey
+            lv_obj_set_style_bg_opa(step_leds[i], LV_OPA_COVER, 0);
+            lv_obj_set_size(step_leds[i], 8, 8); // Small dot
+            lv_obj_set_style_radius(step_leds[i], 4, 0);
+        }
+        
+        // Highlight current step
+        if (is_playing && i == current_step) {
+             lv_obj_set_style_border_color(step_leds[i], lv_color_hex(0xFFFFFF), 0);
+             lv_obj_set_style_border_width(step_leds[i], 2, 0);
+        } else {
+             lv_obj_set_style_border_width(step_leds[i], 0, 0);
+        }
+    }
+}
+
+static void update_lines() {
+    // Hide all lines first
+    for(int i=0; i<NUM_STEPS * 3; i++) {
+        lv_obj_add_flag(lines[i], LV_OBJ_FLAG_HIDDEN);
+    }
+
+    int line_pool_idx = 0;
+    static lv_point_t line_points[NUM_STEPS * 3][2]; 
+
+    // Draw lines for ALL layers
+    for(int l=0; l<3; l++) {
+        if (layers[l].shape == DRUM_SHAPE_OFF) continue;
+
+        int first_active = -1;
+        int prev_active = -1;
+
+        for (int i = 0; i < NUM_STEPS; i++) {
+            if (is_step_active(l, i)) {
+                if (first_active == -1) first_active = i;
+                
+                if (prev_active != -1) {
+                    // Draw line from prev_active to i
+                    lv_point_t p1, p2;
+                    
+                    float angle1 = (prev_active * 360.0f / NUM_STEPS) - 90.0f;
+                    float rad1 = angle1 * 3.14159f / 180.0f;
+                    p1.x = UI_CENTER_X + (int)(cos(rad1) * UI_RADIUS);
+                    p1.y = UI_CENTER_Y + (int)(sin(rad1) * UI_RADIUS);
+
+                    float angle2 = (i * 360.0f / NUM_STEPS) - 90.0f;
+                    float rad2 = angle2 * 3.14159f / 180.0f;
+                    p2.x = UI_CENTER_X + (int)(cos(rad2) * UI_RADIUS);
+                    p2.y = UI_CENTER_Y + (int)(sin(rad2) * UI_RADIUS);
+
+                    line_points[line_pool_idx][0] = p1;
+                    line_points[line_pool_idx][1] = p2;
+
+                    lv_line_set_points(lines[line_pool_idx], line_points[line_pool_idx], 2);
+                    lv_obj_set_style_line_color(lines[line_pool_idx], lv_color_hex(layers[l].color), 0);
+                    
+                    // Style based on selection
+                    if (l == selected_layer_idx) {
+                        lv_obj_set_style_line_width(lines[line_pool_idx], 3, 0);
+                        lv_obj_set_style_line_opa(lines[line_pool_idx], LV_OPA_COVER, 0);
+                    } else {
+                        lv_obj_set_style_line_width(lines[line_pool_idx], 1, 0);
+                        lv_obj_set_style_line_opa(lines[line_pool_idx], LV_OPA_50, 0);
+                    }
+
+                    lv_obj_clear_flag(lines[line_pool_idx], LV_OBJ_FLAG_HIDDEN);
+                    line_pool_idx++;
+                }
+                prev_active = i;
+            }
+        }
+
+        // Close the loop
+        if (first_active != -1 && prev_active != -1 && first_active != prev_active) {
+            lv_point_t p1, p2;
+            
+            float angle1 = (prev_active * 360.0f / NUM_STEPS) - 90.0f;
+            float rad1 = angle1 * 3.14159f / 180.0f;
+            p1.x = UI_CENTER_X + (int)(cos(rad1) * UI_RADIUS);
+            p1.y = UI_CENTER_Y + (int)(sin(rad1) * UI_RADIUS);
+
+            float angle2 = (first_active * 360.0f / NUM_STEPS) - 90.0f;
+            float rad2 = angle2 * 3.14159f / 180.0f;
+            p2.x = UI_CENTER_X + (int)(cos(rad2) * UI_RADIUS);
+            p2.y = UI_CENTER_Y + (int)(sin(rad2) * UI_RADIUS);
+
+            line_points[line_pool_idx][0] = p1;
+            line_points[line_pool_idx][1] = p2;
+
+            lv_line_set_points(lines[line_pool_idx], line_points[line_pool_idx], 2);
+            lv_obj_set_style_line_color(lines[line_pool_idx], lv_color_hex(layers[l].color), 0);
+            
+            if (l == selected_layer_idx) {
+                lv_obj_set_style_line_width(lines[line_pool_idx], 3, 0);
+                lv_obj_set_style_line_opa(lines[line_pool_idx], LV_OPA_COVER, 0);
+            } else {
+                lv_obj_set_style_line_width(lines[line_pool_idx], 1, 0);
+                lv_obj_set_style_line_opa(lines[line_pool_idx], LV_OPA_50, 0);
+            }
+
+            lv_obj_clear_flag(lines[line_pool_idx], LV_OBJ_FLAG_HIDDEN);
+            line_pool_idx++;
+        }
+    }
+}
+
+static void update_param_buttons() {
+    const char* shape_names[] = {"Off", "Tri", "Sqr", "Loz", "Dia"};
+    const char* sound_names[] = {"Kick", "Snare", "HH"};
+    const char* layer_names[] = {"Kick", "Snare", "HH"};
+    
+    // 0: Shape, 1: Offset, 2: BPM, 3: Sound, 4: Layer
+    lv_label_set_text_fmt(lv_obj_get_child(param_btns[0], 0), "%s", shape_names[layers[selected_layer_idx].shape]);
+    lv_label_set_text_fmt(lv_obj_get_child(param_btns[1], 0), "Off:%d", layers[selected_layer_idx].offset);
+    lv_label_set_text_fmt(lv_obj_get_child(param_btns[2], 0), "BPM:%d", current_bpm);
+    lv_label_set_text_fmt(lv_obj_get_child(param_btns[3], 0), "%s", sound_names[layers[selected_layer_idx].sound]);
+    lv_label_set_text_fmt(lv_obj_get_child(param_btns[4], 0), "L:%s", layer_names[selected_layer_idx]);
+
+    // Update Selection State
+    for(int i=0; i<5; i++) {
+        if (i == selected_param_idx) {
+            lv_obj_add_state(param_btns[i], LV_STATE_CHECKED);
+        } else {
+            lv_obj_clear_state(param_btns[i], LV_STATE_CHECKED);
+        }
+    }
+}
+
+void drum_sequencer_update_ui(void) {
+    if (xSemaphoreTake(mutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+        update_leds();
+        update_lines();
+        update_param_buttons();
+        
+        if (is_playing) {
+            lv_label_set_text(play_label, "STOP");
+        } else {
+            lv_label_set_text(play_label, "PLAY");
+        }
+        
+        xSemaphoreGive(mutex);
+    }
+}
+
+static void play_btn_event_handler(lv_event_t * e) {
+    lv_event_code_t code = lv_event_get_code(e);
+    if(code == LV_EVENT_CLICKED) {
+        drum_toggle_play();
+        drum_sequencer_update_ui();
+    }
+}
+
+static void param_click_handler(lv_event_t * e) {
+    intptr_t id = (intptr_t)lv_event_get_user_data(e);
+    if (xSemaphoreTake(mutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+        selected_param_idx = (int)id;
+        xSemaphoreGive(mutex);
+    }
+    drum_sequencer_update_ui();
+}
+
+static void ui_timer_cb(lv_timer_t * timer) {
+    drum_sequencer_update_ui();
+}
+
+void drum_sequencer_create_ui(lv_obj_t *parent) {
+    mutex = xSemaphoreCreateMutex();
+    update_samples_per_step();
+
+    lv_timer_create(ui_timer_cb, 50, NULL);
+
+    // Create Lines (Behind LEDs)
+    for(int i=0; i<NUM_STEPS * 3; i++) {
+        lines[i] = lv_line_create(parent);
+        lv_obj_set_style_line_width(lines[i], 2, 0);
+        lv_obj_set_style_line_rounded(lines[i], true, 0);
+    }
+
+    // Create Circle of LEDs
+    for (int i = 0; i < NUM_STEPS; i++) {
+        step_leds[i] = lv_obj_create(parent);
+        
+        float angle = (i * 360.0f / NUM_STEPS) - 90.0f; // Start at top
+        float rad = angle * 3.14159f / 180.0f;
+        
+        int x = UI_CENTER_X + (int)(cos(rad) * UI_RADIUS) - 10; 
+        int y = UI_CENTER_Y + (int)(sin(rad) * UI_RADIUS) - 10;
+        
+        lv_obj_set_pos(step_leds[i], x, y);
+    }
+
+    // Play Button (Center)
+    play_btn = lv_btn_create(parent);
+    lv_obj_set_size(play_btn, 80, 80);
+    lv_obj_set_style_radius(play_btn, LV_RADIUS_CIRCLE, 0);
+    lv_obj_center(play_btn);
+    lv_obj_add_event_cb(play_btn, play_btn_event_handler, LV_EVENT_CLICKED, NULL);
+
+    play_label = lv_label_create(play_btn);
+    lv_label_set_text(play_label, "PLAY");
+    lv_obj_center(play_label);
+
+    // Parameter Buttons (Ring around center)
+    int radius_params = 65;
+    for(int i=0; i<5; i++) {
+        param_btns[i] = lv_btn_create(parent);
+        lv_obj_set_size(param_btns[i], 44, 44);
+        lv_obj_set_style_radius(param_btns[i], LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_bg_color(param_btns[i], lv_color_hex(0x2A9D8F), 0);
+        lv_obj_set_style_bg_color(param_btns[i], lv_color_hex(0xE76F51), LV_STATE_CHECKED);
+        lv_obj_add_flag(param_btns[i], LV_OBJ_FLAG_CHECKABLE);
+        
+        // 5 buttons evenly spaced
+        // Start at -90 (Top)
+        float angle_deg = -90 + (i * 72);
+        
+        float rad = angle_deg * 3.14159f / 180.0f;
+        int x = UI_CENTER_X + (int)(cos(rad) * radius_params) - 22;
+        int y = UI_CENTER_Y + (int)(sin(rad) * radius_params) - 22;
+        
+        lv_obj_set_pos(param_btns[i], x, y);
+        lv_obj_add_event_cb(param_btns[i], param_click_handler, LV_EVENT_CLICKED, (void*)(intptr_t)i);
+        
+        lv_obj_t * lbl = lv_label_create(param_btns[i]);
+        lv_label_set_text(lbl, "?");
+        lv_obj_set_style_text_font(lbl, &lv_font_montserrat_10, 0);
+        lv_obj_center(lbl);
+    }
+
+    drum_sequencer_update_ui();
+}
+
+void drum_sequencer_init(void) {
+    // Initial setup if needed
+}
+
+// Deprecated setters - kept for compatibility if needed, but better to use encoder
+void drum_set_shape(drum_shape_t shape) {}
+void drum_set_offset(int offset) {}
+void drum_set_bpm(int bpm) {}
+void drum_set_sound(drum_sound_t sound) {}
+
+void drum_toggle_play(void) {
+    if (xSemaphoreTake(mutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+        is_playing = !is_playing;
+        if (is_playing) {
+            current_step = 0;
+            sample_counter = 0;
+        }
+        xSemaphoreGive(mutex);
+    }
+}
+
+void drum_sequencer_on_encoder(int delta) {
+    if (xSemaphoreTake(mutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+        if (selected_param_idx == 0) { // Shape
+            int new_shape = (int)layers[selected_layer_idx].shape + delta;
+            if (new_shape < 0) new_shape = DRUM_SHAPE_COUNT - 1;
+            if (new_shape >= DRUM_SHAPE_COUNT) new_shape = 0;
+            layers[selected_layer_idx].shape = (drum_shape_t)new_shape;
+        } else if (selected_param_idx == 1) { // Offset
+            layers[selected_layer_idx].offset += delta;
+            if (layers[selected_layer_idx].offset < 0) layers[selected_layer_idx].offset = NUM_STEPS - 1;
+            if (layers[selected_layer_idx].offset >= NUM_STEPS) layers[selected_layer_idx].offset = 0;
+        } else if (selected_param_idx == 2) { // BPM
+            current_bpm += delta * 5; // Steps of 5
+            if (current_bpm < 30) current_bpm = 30;
+            if (current_bpm > 300) current_bpm = 300;
+            update_samples_per_step();
+        } else if (selected_param_idx == 3) { // Sound
+            int new_sound = (int)layers[selected_layer_idx].sound + delta;
+            if (new_sound < 0) new_sound = DRUM_SOUND_COUNT - 1;
+            if (new_sound >= DRUM_SOUND_COUNT) new_sound = 0;
+            layers[selected_layer_idx].sound = (drum_sound_t)new_sound;
+        } else if (selected_param_idx == 4) { // Layer
+            selected_layer_idx += delta;
+            if (selected_layer_idx < 0) selected_layer_idx = 2;
+            if (selected_layer_idx > 2) selected_layer_idx = 0;
+        }
+        xSemaphoreGive(mutex);
+        drum_sequencer_update_ui();
+    }
+}

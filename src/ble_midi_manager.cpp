@@ -42,3 +42,21 @@ void setup_ble_midi() {
 void loop_ble_midi() {
     // No periodic task needed for this library
 }
+
+void ble_midi_send_note_on(uint8_t channel, uint8_t note, uint8_t velocity) {
+    if (BLEMidiServer.isConnected()) {
+        BLEMidiServer.noteOn(channel, note, velocity);
+    }
+}
+
+void ble_midi_send_note_off(uint8_t channel, uint8_t note, uint8_t velocity) {
+    if (BLEMidiServer.isConnected()) {
+        BLEMidiServer.noteOff(channel, note, velocity);
+    }
+}
+
+void ble_midi_send_cc(uint8_t channel, uint8_t controller, uint8_t value) {
+    if (BLEMidiServer.isConnected()) {
+        BLEMidiServer.controlChange(channel, controller, value);
+    }
+}
