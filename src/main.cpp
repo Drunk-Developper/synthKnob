@@ -178,9 +178,17 @@ static void user_encoder_loop_task(void *arg)
     EventBits_t even = xEventGroupWaitBits(knob_even_,BIT_EVEN_ALL,pdTRUE,pdFALSE,pdMS_TO_TICKS(5000));
     bool changed = false;
     int change_amount = 0;
+    uint8_t amount_step = 1;
 
-    if(READ_BIT(even,0)) change_amount = -1; // Left
-    if(READ_BIT(even,1)) change_amount = 1;  // Right
+    uint64_t currentTickTime = millis();
+    uint16_t delta_tick = (uint16_t)(currentTickTime - lastTickTime);
+    if(delta_tick < 75){
+        amount_step = (uint8_t)lerp(10.0, 1.0, delta_tick/75.0);
+    }
+    lastTickTime = currentTickTime;
+
+    if(READ_BIT(even,0)) change_amount = -amount_step; // Left
+    if(READ_BIT(even,1)) change_amount = amount_step;  // Right
 
     if (change_amount != 0) {
         bool is_drum_active = false;
