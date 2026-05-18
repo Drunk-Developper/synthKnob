@@ -781,22 +781,16 @@ void drum_sequencer_on_encoder(int delta) {
     if (xSemaphoreTake(mutex, pdMS_TO_TICKS(10)) == pdTRUE) {
         if (selected_param_idx == 0) { // Layer
             selected_layer_idx += delta;
-            if (selected_layer_idx < 0) selected_layer_idx = NUM_LAYERS - 1;
-            if (selected_layer_idx >= NUM_LAYERS) selected_layer_idx = 0;
+            selected_layer_idx = (selected_layer_idx + NUM_LAYERS) % NUM_LAYERS;
         } else if (selected_param_idx == 1) { // Shape (Num Points)
             int new_points = layers[selected_layer_idx].num_points + delta;
-            if (new_points < 0) new_points = 0;
-            if (new_points > MAX_STEPS) new_points = MAX_STEPS;
-            layers[selected_layer_idx].num_points = new_points;
+            layers[selected_layer_idx].num_points = min(max(new_points, 0), sequence_length);;
         } else if (selected_param_idx == 2) { // Offset
-            layers[selected_layer_idx].offset += delta;
-            if (layers[selected_layer_idx].offset < 0) layers[selected_layer_idx].offset = sequence_length - 1;
-            if (layers[selected_layer_idx].offset >= sequence_length) layers[selected_layer_idx].offset = 0;
+            int offset = layers[selected_layer_idx].offset += delta;
+            layers[selected_layer_idx].offset = (offset + sequence_length) % sequence_length;
         } else if (selected_param_idx == 3) { // Sound
             int new_sound = (int)layers[selected_layer_idx].sound + delta;
-            if (new_sound < 0) new_sound = DRUM_SOUND_COUNT - 1;
-            if (new_sound >= DRUM_SOUND_COUNT) new_sound = 0;
-            layers[selected_layer_idx].sound = (drum_sound_t)new_sound;
+            layers[selected_layer_idx].sound = (drum_sound_t)((new_sound + DRUM_SOUND_COUNT) % DRUM_SOUND_COUNT);
         } else if (selected_param_idx == 4) { // Color
             lv_color_t c = lv_color_hex(layers[selected_layer_idx].color);
             lv_color_hsv_t hsv = lv_color_to_hsv(c);
@@ -807,20 +801,18 @@ void drum_sequencer_on_encoder(int delta) {
             layers[selected_layer_idx].color = lv_color_to32(c);
         } else if (selected_param_idx == 5) { // BPM
             current_bpm += delta;
-            if (current_bpm < 30) current_bpm = 30;
-            if (current_bpm > 300) current_bpm = 300;
+            current_bpm =  min(max(current_bpm, 30), 300);
             update_samples_per_step();
         } else if (selected_param_idx == 6) { // Steps
             sequence_length += delta;
-            if (sequence_length < 2) sequence_length = 2;
-            if (sequence_length > MAX_STEPS) sequence_length = MAX_STEPS;
+            sequence_length =  min(max(sequence_length, 2), MAX_STEPS);
             // Reset current step if out of bounds
             if (current_step >= sequence_length) current_step = 0;
+            layers[selected_layer_idx].num_points = min(max(layers[selected_layer_idx].num_points, 0), sequence_length);
+            layers[selected_layer_idx].offset = min(max(layers[selected_layer_idx].offset, 0), sequence_length-1);
         } else if (selected_param_idx == 7) { // Volume
             int vol = layers[selected_layer_idx].volume + delta * 5; // Scaling up/down faster
-            if (vol < 0) vol = 0;
-            if (vol > 127) vol = 127;
-            layers[selected_layer_idx].volume = vol;
+            layers[selected_layer_idx].volume = min(max(vol, 0), 127);
         }
         
         // Send MIDI CC
