@@ -172,6 +172,7 @@ static void _knob_right_cb(void *arg, void *data)
 
 static void user_encoder_loop_task(void *arg)
 {
+  uint64_t lastTickTime = 0;
   for(;;)
   {
     EventBits_t even = xEventGroupWaitBits(knob_even_,BIT_EVEN_ALL,pdTRUE,pdFALSE,pdMS_TO_TICKS(5000));
@@ -198,19 +199,15 @@ static void user_encoder_loop_task(void *arg)
             param_values[current_param_idx] += change_amount;
             
             if (current_param_idx == 10) { // Octave
-                 if (param_values[current_param_idx] < 1) param_values[current_param_idx] = 1;
-                 if (param_values[current_param_idx] > 6) param_values[current_param_idx] = 6;
+                param_values[current_param_idx] = min(max(param_values[current_param_idx], 1), 6);
             } else if (current_param_idx == 11) { // Scale
-                 if (param_values[current_param_idx] < 0) param_values[current_param_idx] = 0;
-                 if (param_values[current_param_idx] >= NUM_SCALES) param_values[current_param_idx] = NUM_SCALES - 1;
-                 update_note_visibility();
+                param_values[current_param_idx] = min(max(param_values[current_param_idx], 0), NUM_SCALES);
+                update_note_visibility();
             } else if (current_param_idx == 12) { // Root
-                 if (param_values[current_param_idx] < 0) param_values[current_param_idx] = 0;
-                 if (param_values[current_param_idx] > 11) param_values[current_param_idx] = 11;
-                 update_note_visibility();
+                param_values[current_param_idx] = (param_values[current_param_idx] + 12) % 12;
+                update_note_visibility();
             } else {
-                 if (param_values[current_param_idx] < 0) param_values[current_param_idx] = 0;
-                 if (param_values[current_param_idx] > 100) param_values[current_param_idx] = 100;
+                param_values[current_param_idx] = min(max(param_values[current_param_idx], 0), 100);
             }
 
             // Apply to Synth
